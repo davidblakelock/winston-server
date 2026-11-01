@@ -220,3 +220,49 @@ export async function getRecentBriefingTexts(userName: string, days = 2): Promis
     return [];
   }
 }
+
+/**
+ * Returns just the Daily Discovery header line from each of the last N days'
+ * briefings (most recent first), extracted server-side rather than left for
+ * Claude to find inside a wall of full-day prose. Confirmed live this
+ * mattered: getRecentBriefingTexts's existing 4-day full-text window
+ * technically DID contain the exact same pick ("The Big Combo" (1955)) both
+ * times it was recommended, four days apart, and Claude still repeated it
+ * verbatim — the instruction to check RECENT BRIEFINGS existed, but finding
+ * one specific line inside four separate full days of prose and comparing it
+ * against a fifth draft in progress is a much easier thing to miss than a
+ * short, explicit list of exactly what's being asked for here. Separately,
+ * confirmed live the picks clustered on one category (film noir) for most of
+ * three weeks with only two interruptions — far beyond what any single
+ * day-to-day "don't repeat yesterday" check could ever catch, which is why
+ * this pulls a much wider window (14 days) than the general recap text does.
+ */
+export async function getRecentDailyDiscoveryPicks(userName: string, days = 14): Promise<string[]> {
+  const today = ctDateKey();
+  try {
+    const { rows } = await query<{ date_key: string; briefing_text: string | null }>(
+      `SELECT date_key, briefing_text FROM morning_static_context
+        WHERE user_name = $1
+          AND date_key < $2
+          AND date_key >= (CURRENT_DATE - ($3 || ' days')::interval)::text
+          AND briefing_text IS NOT NULL
+        ORDER BY date_key DESC`,
+      [userName, today, String(days)]
+    );
+    const picks: string[] = [];
+    for (const row of rows) {
+      const text = row.briefing_text;
+      if (!text) continue;
+      // Matches the "📚 Daily Discovery\n\n**title**" shape the prompt
+      // itself instructs Claude to produce — tolerant of the header's emoji
+      // varying (only "Daily Discovery" itself is fixed) and of the title
+      // line being bold or plain.
+      const match = text.match(/Daily Discovery\s*\n+\*{0,2}([^\n*]+)\*{0,2}/i);
+      if (match) picks.push(`${row.date_key}: ${match[1].trim()}`);
+    }
+    return picks;
+  } catch (err) {
+    console.warn("[BriefingCache] Could not load recent Daily Discovery picks:", err);
+    return [];
+  }
+}

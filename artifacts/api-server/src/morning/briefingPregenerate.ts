@@ -8,7 +8,7 @@ import { getUserLocationContext } from "../lib/userTimezone.js";
 import { getGoals } from "../goals/goalsManager.js";
 import { getCachedWeather } from "../weather/weatherCache.js";
 import { MODEL_SONNET } from "../lib/models.js";
-import { getRecentBriefingTexts, saveBriefingText } from "./briefingCache.js";
+import { getRecentBriefingTexts, getRecentDailyDiscoveryPicks, saveBriefingText } from "./briefingCache.js";
 import { fetchTodayEvents } from "../google/calendar.js";
 import { query } from "../db.js";
 import { fetchFromAdapters, recencyLabel } from "../connectionEngine/memorySourceAdapters.js";
@@ -83,7 +83,9 @@ WEIRD/FUNNY STORY — HARD LIMIT: From Search 4's results, pick one or two genui
 
 Do not add a closing punchline, wisecrack, or "tracks perfectly" / "no résumé update necessary" / "did not have a good [day]" style wit of your own — that's invented color, not something Search 4 actually returned, and it's the main reason this section keeps running long. Report the specific real facts the source gave you and stop; the story itself is the punchline, you don't need to add one. Use only real facts from what you found — never invent specific details, backstory, or embellishment to make a story land better. This is a quick, punchy palate-cleanser, not a feature story. Skip anything that's political, crime-related, cruel, sad, or just a routine "odd but not funny" wire-service item with no real twist — most generic search results will be exactly that, which is why Search 4 points you at outlets that actually curate for this quality specifically. If nothing from Search 4 genuinely clears this bar, skip this section entirely rather than settling for a weak one — a missing story is better than a boring one.
 
-DAILY DISCOVERY: Give this section a header of "📚 Daily Discovery" if the pick is a book, or a different single emoji + "Daily Discovery" that actually fits the category (🎬 for a film/show, 🎵 for an album/artist, 🎙️ for a podcast, 🍽️ for a recipe/restaurant, 🗺️ for a place/activity, etc.) — match the header to what you're actually recommending, don't default to the book emoji out of habit. Recommend ONE real, specific thing this person would plausibly enjoy — a book, film, show, album, podcast episode, recipe, restaurant, place, or activity, whichever genuinely fits what the context below actually shows interest in. Do not default to books just because that's the familiar choice; let their real hobbies, goals, and activity decide the category each day, and vary the category day to day rather than picking the same one repeatedly (check RECENT BRIEFINGS below).
+DAILY DISCOVERY: Give this section a header of "📚 Daily Discovery" if the pick is a book, or a different single emoji + "Daily Discovery" that actually fits the category (🎬 for a film/show, 🎵 for an album/artist, 🎙️ for a podcast, 🍽️ for a recipe/restaurant, 🗺️ for a place/activity, etc.) — match the header to what you're actually recommending, don't default to the book emoji out of habit. Recommend ONE real, specific thing this person would plausibly enjoy — a book, film, show, album, podcast episode, recipe, restaurant, place, or activity, whichever genuinely fits what the context below actually shows interest in. Do not default to books just because that's the familiar choice; let their real hobbies, goals, and activity decide the category each day.
+
+CATEGORY LOCK-IN — READ THE LIST BELOW BEFORE PICKING: check the RECENT DAILY DISCOVERY PICKS list further down against the exact rules below. This has gone wrong twice, confirmed live: (1) the identical pick — same title, same film, "The Big Combo" (1955) — was recommended twice, four days apart, even though the earlier one was still sitting in that day's own RECENT BRIEFINGS text; and (2) far more broadly, film noir specifically ran as the pick on roughly 7 of 11 consecutive mornings, with the only breaks being two jazz/Miles Davis picks and one cooking podcast — a reasonable-sounding "vary it day to day" instruction did not prevent an entire category from quietly taking over for weeks. Two hard rules now, not a suggestion to use judgment on: (a) NEVER recommend the same specific title/subject that appears anywhere in that list, full stop; (b) look at the category (book/film/album/podcast/recipe/place/activity — not the specific title) of the most recent 1-2 entries in that list and do not repeat that category today — if the last pick was a film, today's must be something else in kind, not another film with a different title. If the whole list skews toward one category, that is itself the signal to actively pick from an underused one today, not a reason to assume that category is simply "what this person likes" and keep going back to it.
 
 DISCOVERY, NOT A MIRROR: this is a real discovery — something NEW they haven't already found — not a reflection of something already in front of you. Their interests/hobbies, active goals, favorite restaurants, and the Attic/life-capture/chat activity block are SIGNAL about their taste, not a menu of eligible picks. Never recommend the actual subject of an existing restaurant/Attic/list entry, and never recommend an obvious neighbor of one either — the same city, the same trip, the same named place with a new label on it. If they sent a bar in Edinburgh to the Attic, that tells you they're drawn to a certain kind of place; it does not mean tomorrow's pick is another bar in Scotland. Confirmed live this keeps happening: a Paris bistro one day, a Scotland bar the next, both lifted straight from Attic entries the person had already captured themselves — that's the opposite of a discovery. Use the signal to reason toward something genuinely different in kind, not just in name.
 
@@ -276,7 +278,7 @@ async function fetchTodayTodos(userName: string, tz: string): Promise<string[]> 
 
 // ── Context-gathering for generateDailyBrief ──────────────────────────────────
 async function buildDailyBriefContext(userName: string): Promise<{ block: string; includeMarkets: boolean }> {
-  const [profile, goals, restaurants, memories, stoic, recentBriefings, atticActivity] = await Promise.all([
+  const [profile, goals, restaurants, memories, stoic, recentBriefings, atticActivity, recentDiscoveryPicks] = await Promise.all([
     getProfile(userName).catch(() => null),
     getGoals(userName).catch((): Awaited<ReturnType<typeof getGoals>> => []),
     getRestaurants(userName).catch((): Awaited<ReturnType<typeof getRestaurants>> => []),
@@ -298,6 +300,7 @@ async function buildDailyBriefContext(userName: string): Promise<{ block: string
     // briefing at all despite being real, live sources of what this person
     // is actually into.
     fetchFromAdapters(userName, ["attic_item", "life_capture", "chat_fact"], 30).catch((): Awaited<ReturnType<typeof fetchFromAdapters>> => []),
+    getRecentDailyDiscoveryPicks(userName, 14).catch(() => []),
   ]);
 
   const name = profile?.name ?? userName;
@@ -365,6 +368,10 @@ async function buildDailyBriefContext(userName: string): Promise<{ block: string
     ? recentBriefings.map((t, i) => `[Briefing from ${i === 0 ? "yesterday" : i + 1 + " days ago"}]\n${t}`).join("\n\n")
     : "None on file — this is either the first briefing or none were saved recently.";
 
+  const recentDiscoveryPicksBlock = recentDiscoveryPicks.length > 0
+    ? recentDiscoveryPicks.join("\n")
+    : "None on file — this is either the first briefing or none were saved recently.";
+
   const today = new Date().toLocaleDateString("en-US", {
     weekday: "long", year: "numeric", month: "long", day: "numeric",
   });
@@ -395,7 +402,10 @@ Attic / life-capture / chat activity from the last 30 days (raw, across sources 
 ${atticActivityBlock}
 Today's reflection: ${stoicLine}
 RECENT BRIEFINGS (for avoiding repeats only — never read this back or reference it directly): the sports result, the weird/funny story, the Daily Discovery pick, and the news angles below were already delivered recently. Today's actual news will naturally differ since real events happened since then, but do not report the same game/score again, pick the same weird/funny story, recommend the same Daily Discovery pick again, or lean on the same angle for an interest-tied story again — if your search for a fresh weird/funny story doesn't turn up something different from what's shown here, skip that section rather than repeat it; same for Daily Discovery if you can't think of a genuinely different pick that still fits. A repeat means the same underlying event, game, or idea — reworded, re-dated, or told with different specific details is still the same repeat if it's the same real thing underneath, not a fresh one just because the sentence looks different from what's shown below.
-${recentBriefingsBlock}`;
+${recentBriefingsBlock}
+
+RECENT DAILY DISCOVERY PICKS — last 14 days, most recent first (this is the exact title/category sent on each of these dates; check this list specifically before writing today's pick, in addition to the fuller RECENT BRIEFINGS above):
+${recentDiscoveryPicksBlock}`;
 
   return { block, includeMarkets };
 }
