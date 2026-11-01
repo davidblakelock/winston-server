@@ -6,6 +6,21 @@
 export function normalizeTtsText(text: string): string {
   let s = text;
 
+  // ── Currency with magnitude words (billion/million/trillion) ─────────────
+  // Must run BEFORE the plain-dollar rules below. Confirmed live: "$2.1
+  // billion" was read back as "2 dollars billion" — the bare "$(\d[\d,]*)"
+  // rule further down matches only the "$2" (a word boundary falls right
+  // before the decimal point), splices in "dollars" immediately after it,
+  // and leaves ".1 billion" dangling as literal trailing text: "2
+  // dollars.1 billion". Same break on "$150 million" → "150 dollars
+  // million" and "$1 trillion" → "1 dollars trillion" — the magnitude word
+  // ends up stranded after "dollars" instead of before it. The Morning Run
+  // Down's Markets and News sections cite monetary magnitudes in nearly
+  // every briefing, so this fires constantly, not as an edge case.
+  s = s.replace(/\$(\d[\d,]*(?:\.\d+)?)\s*(billion|million|trillion)\b/gi, (_, n, mag) =>
+    `${n.replace(/,/g, "")} ${mag.toLowerCase()} dollars`
+  );
+
   // ── Currency ───────────────────────────────────────────────────────────────
   // $1,250.00 → "1250 dollars"  (drop "and 00 cents" — sounds robotic)
   s = s.replace(/\$(\d[\d,]*)\.00\b/g, (_, d) => `${d.replace(/,/g, "")} dollars`);
