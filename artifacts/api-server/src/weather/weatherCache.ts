@@ -22,6 +22,12 @@ export interface CachedWeather {
   low: number;
   condition: string;
   precipChance: number;
+  // Highest thunderstorm probability for today across daytime AND nighttime
+  // (see fetchFromGoogle's comment on precipChance below for why both
+  // matter) — surfaced as its own field rather than folded into
+  // precipChance since "60% chance of a storm tonight" is a materially
+  // different thing to warn about than "60% chance of light rain."
+  thunderstormChance: number;
   humidity: number;
   windSpeed: number;
   uvIndex: number;
@@ -67,15 +73,27 @@ interface GoogleCurrentConditions {
   };
 }
 
+interface GoogleDayPartForecast {
+  weatherCondition?: { description?: { text?: string } };
+  precipitation?: { probability?: { percent?: number } };
+  thunderstormProbability?: number;
+  uvIndex?: number;
+}
+
 interface GoogleForecastDay {
   displayDate?: { year?: number; month?: number; day?: number };
   maxTemperature?: { degrees?: number };
   minTemperature?: { degrees?: number };
-  daytimeForecast?: {
-    weatherCondition?: { description?: { text?: string } };
-    precipitation?: { probability?: { percent?: number } };
-    uvIndex?: number;
-  };
+  daytimeForecast?: GoogleDayPartForecast;
+  // Confirmed live (Dec 7): a day's RAIN chance was reported as a flat 5%
+  // ("zero chance of rain" in one case) while the user experienced actual
+  // storms — traced to this field being read only from daytimeForecast.
+  // Google's daily forecast splits each day into a daytime window (~7am-7pm
+  // local) and this nighttimeForecast window (~7pm-7am) with its OWN
+  // separate precipitation/thunderstorm numbers; a storm arriving in the
+  // evening lives entirely in this half and was previously invisible to
+  // every consumer of CachedWeather.
+  nighttimeForecast?: GoogleDayPartForecast;
 }
 
 async function fetchFromGoogle(city: string, lat: number, lon: number, tz = "UTC"): Promise<CachedWeather> {
@@ -117,12 +135,22 @@ async function fetchFromGoogle(city: string, lat: number, lon: number, tz = "UTC
   const high = Math.round(today?.maxTemperature?.degrees ?? current.currentConditionsHistory?.maxTemperature?.degrees ?? current.temperature?.degrees ?? 0);
   const low = Math.round(today?.minTemperature?.degrees ?? current.currentConditionsHistory?.minTemperature?.degrees ?? current.temperature?.degrees ?? 0);
   const uvIndexMax = today?.daytimeForecast?.uvIndex ?? current.uvIndex ?? 0;
-  // Use daily forecast precipitation chance (not just current-hour chance) for today's rain probability
-  const todayPrecipChance = Math.round(
-    today?.daytimeForecast?.precipitation?.probability?.percent ??
-    current.precipitation?.probability?.percent ??
-    0
-  );
+  // Take the HIGHER of daytime (~7am-7pm local) and nighttime (~7pm-7am)
+  // for both rain and thunderstorm chance — a once-a-day briefing describes
+  // the whole day the user is about to live through, not just the daytime
+  // half of Google's own forecast split. Confirmed live (Dec 7): this used
+  // to read daytimeForecast only, so an evening storm sitting entirely in
+  // nighttimeForecast was invisible — the briefing said "zero chance of
+  // rain" while storms were in fact forecast for later that day.
+  const todayPrecipChance = Math.round(Math.max(
+    today?.daytimeForecast?.precipitation?.probability?.percent ?? 0,
+    today?.nighttimeForecast?.precipitation?.probability?.percent ?? 0,
+    current.precipitation?.probability?.percent ?? 0
+  ));
+  const todayThunderstormChance = Math.round(Math.max(
+    today?.daytimeForecast?.thunderstormProbability ?? 0,
+    today?.nighttimeForecast?.thunderstormProbability ?? 0
+  ));
 
   // Compute today's date in CT — used to set isToday on the rare case the API
   // shifts days, but the first entry will always be tomorrow (day 1).
@@ -155,6 +183,23 @@ async function fetchFromGoogle(city: string, lat: number, lon: number, tz = "UTC
     };
   });
 
+  // Confirmed live (Dec 7): a Morning Run Down reported a 65°F high that a
+  // same-day later query of the same location showed as 55.5°F — a genuine
+  // live API response at generation time, not a stale cache read (the log
+  // for that exact fetch shows a cache MISS, i.e. a fresh call). Google's
+  // daily forecast model can legitimately revise a volatile day's number by
+  // double digits over a few hours (most likely here: an incoming cold
+  // front whose timing/severity sharpens as the day goes on), and there's
+  // no "more correct" number available at generation time to use instead —
+  // a morning briefing can only ever report the morning's best-available
+  // model output. What WAS missing is any record of what that model output
+  // actually was at fetch time, which made this unfalsifiable after the
+  // fact. Logging the raw numbers (plus the exact day-0 date Google
+  // returned, in case a day-index mismatch is ever the real cause instead)
+  // so a future large swing can be confirmed as model revision — or ruled
+  // out as something else — same day, not weeks later from memory.
+  console.log(`[WeatherCache] Fetched values (${city}) at ${fetchedAt} — day0Date=${JSON.stringify(today?.displayDate)} high=${high} low=${low} precipChance=${todayPrecipChance} thunderstormChance=${todayThunderstormChance} condition=${current.weatherCondition?.description?.text}`);
+
   return {
     city,
     temp: Math.round(current.temperature?.degrees ?? 0),
@@ -163,6 +208,7 @@ async function fetchFromGoogle(city: string, lat: number, lon: number, tz = "UTC
     low,
     condition: current.weatherCondition?.description?.text?.toLowerCase() ?? "conditions unknown",
     precipChance: todayPrecipChance,
+    thunderstormChance: todayThunderstormChance,
     humidity: Math.round(current.relativeHumidity ?? 0),
     windSpeed: Math.round(current.wind?.speed?.value ?? 0),
     uvIndex: Math.round(current.uvIndex ?? 0),

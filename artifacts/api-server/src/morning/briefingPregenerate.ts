@@ -329,7 +329,12 @@ async function buildDailyBriefContext(userName: string): Promise<{ block: string
     const coords = await resolveWeatherCoords(city, locationContext, profile);
     if (coords) {
       const w = await getCachedWeather(city, coords.lat, coords.lon, tz);
-      weatherLine = `${w.temp}°F (feels like ${w.feelsLike}°F), ${w.condition}, ${w.precipChance}% chance of rain, high ${w.high}°F / low ${w.low}°F.`;
+      // thunderstormChance surfaced as its own clause only when it's
+      // actually meaningful — confirmed live a storm forecast for later in
+      // the day used to be completely invisible here (precipChance alone
+      // came from the daytime-only forecast window; see weatherCache.ts).
+      const stormClause = w.thunderstormChance >= 30 ? `, ${w.thunderstormChance}% chance of thunderstorms` : "";
+      weatherLine = `${w.temp}°F (feels like ${w.feelsLike}°F), ${w.condition}, ${w.precipChance}% chance of rain${stormClause}, high ${w.high}°F / low ${w.low}°F.`;
     }
   } catch (err) {
     logger.warn({ err, userName }, "[DailyBrief] Weather fetch failed");

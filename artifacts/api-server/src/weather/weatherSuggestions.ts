@@ -62,14 +62,22 @@ export function getWeatherSuggestions(
     return start.toDateString() === today.toDateString();
   });
 
-  const { condition, precipChance, high, low } = weather;
+  const { condition, precipChance, thunderstormChance, high, low } = weather;
 
   // ── Severe weather override ─────────────────────────────────────────────────
-  if (isSevereWeather(condition)) {
+  // isSevereWeather(condition) only ever sees the CURRENT, right-now
+  // condition text — it can't catch a storm that's forecast for later
+  // today but hasn't started yet. thunderstormChance (from the day's
+  // actual forecast, daytime+nighttime combined — see weatherCache.ts) is
+  // what catches that case; confirmed live this gap let a forecast storm
+  // go completely unflagged by this feature.
+  if (isSevereWeather(condition) || thunderstormChance >= 40) {
     suggestions.push({
       type: "severe_weather",
       title: "Severe Weather Alert",
-      message: `Severe weather conditions (${condition}) — review any outdoor plans today.`,
+      message: isSevereWeather(condition)
+        ? `Severe weather conditions (${condition}) — review any outdoor plans today.`
+        : `${thunderstormChance}% chance of thunderstorms today — review any outdoor plans.`,
       severity: "alert",
     });
     return suggestions; // severe weather supercedes everything else
