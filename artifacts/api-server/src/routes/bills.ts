@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import express from "express";
 import { authenticate } from "../auth/middleware.js";
-import { markBillPaid, clearBillPaid, getBills, addBill, computeNextDueDate, computeCycleStartDate, type Category, type Frequency } from "../bills/billManager.js";
+import { markBillPaid, clearBillPaid, getBills, addBill, updateBill, removeBillById, computeNextDueDate, computeCycleStartDate, type Category, type Frequency } from "../bills/billManager.js";
 
 import { createReminder } from "../reminders/reminderManager.js";
 import { scanForBillAnomalies } from "../bills/billAnomalyScanner.js";
@@ -232,6 +232,56 @@ router.post("/bills", express.json({ limit: "1mb" }), async (req, res) => {
     } else {
       res.json({ ok: true, bill: result.bill });
     }
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// ── PUT /api/bills/:id — edit a bill (My Bills "Edit Bill" form) ─────────────
+// See the DELETE route just below for the matching bug this fixes — same
+// missing-route failure, same silent-404, same reason "Save" on an edit
+// looked like it worked (no error shown) but nothing actually changed.
+router.put("/bills/:id", express.json({ limit: "1mb" }), async (req, res) => {
+  const userName = await authenticate(req, res);
+  if (!userName) return;
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ error: "Invalid bill id" });
+    return;
+  }
+  const { name, category, frequency, dueDay, amount, notes } = req.body as {
+    name?: string; category?: Category; frequency?: Frequency;
+    dueDay?: number; amount?: string; notes?: string;
+  };
+  if (!name || !category || !frequency || !dueDay) {
+    res.status(400).json({ error: "name, category, frequency, dueDay are required" });
+    return;
+  }
+  try {
+    const updated = await updateBill(id, { name, category, frequency, dueDay, amount, notes }, userName);
+    res.json({ ok: true, updated });
+  } catch (err) {
+    res.status(500).json({ error: String(err) });
+  }
+});
+
+// ── DELETE /api/bills/:id — remove a bill (My Bills "Remove Bill" button) ─────
+// Confirmed live: this route never existed — app/bills.tsx's handleDelete has
+// been firing a DELETE to this exact path all along, 404ing silently (its
+// fetch call never checks response.ok), so the button appeared to do
+// nothing. Soft-delete via removeBillById (active = false), matching the
+// existing chat-driven removeBill — never a hard row delete.
+router.delete("/bills/:id", async (req, res) => {
+  const userName = await authenticate(req, res);
+  if (!userName) return;
+  const id = parseInt(req.params.id, 10);
+  if (isNaN(id)) {
+    res.status(400).json({ error: "Invalid bill id" });
+    return;
+  }
+  try {
+    const removed = await removeBillById(id, userName);
+    res.json({ ok: true, removed });
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }

@@ -262,12 +262,49 @@ export async function addBill(
   };
 }
 
+// Counterpart to addBill for app/bills.tsx's "Edit Bill" form (BillFormModal),
+// which always resubmits every field on save, not a sparse patch — so this
+// writes all of them rather than COALESCE-merging. Confirmed live alongside
+// the missing DELETE route: there was no PUT /bills/:id route either, so
+// editing a bill had the exact same silent-404 failure as deleting one.
+export async function updateBill(
+  id: number,
+  fields: { name: string; category: Category; frequency: Frequency; dueDay: number; amount?: string | null; notes?: string | null },
+  userName = NATIVE_STORED_NAME
+): Promise<boolean> {
+  const { rows } = await query(
+    `UPDATE financial_obligations
+     SET name = $1, category = $2, frequency = $3, due_day = $4, amount = $5, notes = $6
+     WHERE user_name = $7 AND id = $8 AND active = true
+     RETURNING id`,
+    [fields.name, fields.category, fields.frequency, fields.dueDay, fields.amount ?? null, fields.notes ?? null, userName, id]
+  );
+  return rows.length > 0;
+}
+
 export async function removeBill(nameQuery: string, userName = NATIVE_STORED_NAME): Promise<boolean> {
   const { rows } = await query(
     `UPDATE financial_obligations SET active = false
      WHERE user_name = $1 AND lower(name) LIKE lower($2) AND active = true
      RETURNING id`,
     [userName, `%${nameQuery}%`]
+  );
+  return rows.length > 0;
+}
+
+// Same soft-delete as removeBill above (name-query, chat-driven) — this is
+// the id-based counterpart for the native app's My Bills "Remove Bill"
+// button (app/bills.tsx's handleDelete), which already knows the exact
+// row. Confirmed live: routes/bills.ts never had a DELETE /bills/:id route
+// at all — the button's fetch call 404'd silently (never checked
+// response.ok), so tapping it looked like nothing happened, which is
+// exactly what the user reported.
+export async function removeBillById(id: number, userName = NATIVE_STORED_NAME): Promise<boolean> {
+  const { rows } = await query(
+    `UPDATE financial_obligations SET active = false
+     WHERE user_name = $1 AND id = $2 AND active = true
+     RETURNING id`,
+    [userName, id]
   );
   return rows.length > 0;
 }
