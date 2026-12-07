@@ -120,11 +120,16 @@ export function getPendingReplyEmails(userName: string): PendingReplyEmail[] {
 }
 
 // Merges new items by gmailId (no duplicates), keeps existing pending items indefinitely.
-export function addPendingReplyEmails(userName: string, newEmails: PendingReplyEmail[]): void {
+// Returns the count actually added (i.e. genuinely new, not already pending) — the
+// background scanner uses this to gate its own "new email" counters/notification on
+// whether anything NEW actually happened this scan, not just whether an already-unread,
+// already-queued email got reclassified again (see backgroundEmailScanner.ts's caller).
+export function addPendingReplyEmails(userName: string, newEmails: PendingReplyEmail[]): number {
   const existing = _pendingReplyEmailsMap.get(userName) ?? [];
   const existingIds = new Set(existing.map(e => e.gmailId));
   const toAdd = newEmails.filter(e => !existingIds.has(e.gmailId));
   _pendingReplyEmailsMap.set(userName, [...existing, ...toAdd]);
+  return toAdd.length;
 }
 
 // Called when a specific email is handled (replied to, dismissed, or detected as no longer unread).

@@ -43,6 +43,7 @@ import { scanReservationEmails } from "./reservationScanner.js";
 import { checkForConflict, addOneHour } from "../email/meetingScanner.js";
 import { query } from "../db.js";
 import { handleOrderResult, scanOrderStatusUpdates } from "../orders/gmailOrderScanner.js";
+import { markEmailRead } from "../google/gmail.js";
 
 const TZ = "UTC";
 
@@ -111,6 +112,13 @@ async function handleRecord(userName: string, msgId: string, body: string, resul
   const rec = result.record;
   if (!rec) {
     logger.info({ msgId, subject: result._subject }, "[BgEmailScanner] Record dropped — no record fields extracted");
+    // Mark read even on a drop — there's nothing more this email will ever
+    // yield (same classification, same missing fields, every time), so
+    // leaving it unread just means every future scan pays for a full
+    // Gmail fetch + Haiku classification call on it again, forever. See
+    // the mark-read comment on the success path below for the matching
+    // user-visible bug this also fixes.
+    await markEmailRead(msgId, userName).catch(() => {});
     return;
   }
   await insertUserRecord(userName, {
@@ -128,6 +136,18 @@ async function handleRecord(userName: string, msgId: string, body: string, resul
     rawSnippet: body.slice(0, 500),
     gmailId: msgId,
   });
+  // Confirmed live: nothing in this auto-capture path ever removed Gmail's
+  // UNREAD label, so a filed record's source email kept reappearing in
+  // every subsequent is:unread scan — re-classified, re-"saved" (a no-op
+  // thanks to insertUserRecord's own gmailId dedup, but re-counted into
+  // this scan's totalEmails regardless) — and in the user-facing "check my
+  // email" digest's own separate is:unread fetch, which has no dedup of
+  // its own at all. That's the direct cause of the push notification
+  // re-firing for mail that was already filed, and the chat digest's
+  // "X emails" count never shrinking. Marking read once filed — the exact
+  // same action the user's own manual triage already takes for a handled
+  // email — removes it from both.
+  await markEmailRead(msgId, userName).catch(() => {});
   logger.info({ vendor: rec.vendorName, category: rec.category, msgId }, "[BgEmailScanner] Record saved");
 }
 
@@ -142,9 +162,15 @@ async function handleOrder(userName: string, msgId: string, from: string, subjec
   const order = result.order;
   if (!order) {
     logger.info({ msgId, subject: result._subject }, "[BgEmailScanner] Order dropped — no order fields extracted");
+    // See handleRecord's matching comment — same reasoning, same fix.
+    await markEmailRead(msgId, userName).catch(() => {});
     return;
   }
   const created = await handleOrderResult(userName, msgId, from, subject, order);
+  // See handleRecord's mark-read comment for why — same auto-capture
+  // pattern, same bug (an order email reappeared as "Order saved" on
+  // every scan, confirmed live, hours apart, for the same gmailId).
+  await markEmailRead(msgId, userName).catch(() => {});
   logger.info(
     { msgId, subject: result._subject, retailer: order.retailer, created },
     created ? "[BgEmailScanner] Order saved" : "[BgEmailScanner] Order classified but not written — see handleOrderResult log above for why"
@@ -153,6 +179,14 @@ async function handleOrder(userName: string, msgId: string, from: string, subjec
 
 // ── Meeting handler ───────────────────────────────────────────────────────────
 
+// Returns true only when a genuinely NEW pending meeting request was queued
+// this call — the caller uses this to decide whether to increment its
+// per-scan "meetings" counter (which feeds the push notification's count
+// and gate). Confirmed live: previously this counted unconditionally on
+// every branch, including the "already pending" and "already on calendar"
+// dead-end paths — so a single still-unread meeting-request email kept
+// re-incrementing the count and re-firing the push notification on every
+// scan cycle, forever, with nothing new having actually happened.
 async function handleMeeting(
   userName: string,
   msgId: string,
@@ -160,7 +194,7 @@ async function handleMeeting(
   subject: string,
   result: ClassifiedEmail,
   confirmedMeetings: { from: string; subject: string; proposedDateTimeStr: string | null }[],
-): Promise<void> {
+): Promise<boolean> {
   // Parse organizer name and email from the raw From header — used by both paths
   const fromMatch = from.match(/^(.*?)\s*<([^>]+)>$/);
   const organizerName = fromMatch
@@ -171,12 +205,17 @@ async function handleMeeting(
   if (result.meeting?.isConfirmation) {
     confirmedMeetings.push({ from: organizerName, subject, proposedDateTimeStr: result.meeting.proposedDateTimeStr ?? null });
     logger.info({ from: organizerName, proposedDateTimeStr: result.meeting.proposedDateTimeStr }, "[BgEmailScanner] Meeting confirmation noted");
-    return;
+    // Purely informational, one-time — same reasoning as handleRecord's
+    // mark-read comment. Without this, the same confirmation email got
+    // re-"noted" (and re-counted) on every scan for as long as it sat
+    // unread.
+    await markEmailRead(msgId, userName).catch(() => {});
+    return false;
   }
 
   const existing = getPendingMeetingRequests(userName);
   const existingIds = new Set(existing.map((m) => m.gmailId));
-  if (existingIds.has(msgId)) return;
+  if (existingIds.has(msgId)) return false;
 
   const meeting = result.meeting;
   const proposedDateOnly  = meeting?.proposedDateTimeStr?.split(" ")[0] ?? null;
@@ -191,7 +230,10 @@ async function handleMeeting(
   }
   if (alreadyScheduled) {
     logger.info({ organizer: organizerName, proposedDateTimeStr: meeting?.proposedDateTimeStr, conflictingEvent: conflictingEventName }, "[BgEmailScanner] Meeting already on calendar — skipping pending");
-    return;
+    // Already resolved — nothing left for this email to tell us. Mark read
+    // so it stops being re-classified (and re-logged) every scan.
+    await markEmailRead(msgId, userName).catch(() => {});
+    return false;
   }
 
   const newRequest: DetectedMeetingRequest = {
@@ -209,18 +251,30 @@ async function handleMeeting(
 
   setPendingMeetingRequests(userName, [...existing, newRequest]);
   logger.info({ organizer: organizerName, proposedDateTimeStr: meeting?.proposedDateTimeStr }, "[BgEmailScanner] Meeting queued");
+  // Deliberately NOT marked read here — this is a genuine pending request
+  // still awaiting the user's actual response, unlike the three dead-end/
+  // informational branches above. The existing auto-clear loop at the top
+  // of runScan already detects when the user (or Gmail itself) marks it
+  // read elsewhere and drops it from the pending list accordingly.
+  return true;
 }
 
 // ── Social handler ────────────────────────────────────────────────────────────
 
-async function handleSocial(userName: string, msgId: string, from: string, result: ClassifiedEmail): Promise<void> {
+// Returns true only when this email was genuinely newly queued for reply —
+// same reasoning and same caller-side use as handleMeeting's return value
+// above. addPendingReplyEmails already deduped internally by gmailId, but
+// the caller used to count unconditionally regardless, so a single
+// still-unread "needs a reply" email re-triggered the push notification on
+// every scan for as long as it sat there un-replied-to.
+async function handleSocial(userName: string, msgId: string, from: string, result: ClassifiedEmail): Promise<boolean> {
   const fromMatch = from.match(/^(.*?)\s*<([^>]+)>$/);
   const displayName = fromMatch
     ? fromMatch[1].trim().replace(/^["']|["']$/g, "") || senderDisplayName(from)
     : senderDisplayName(from);
   const fromEmail = fromMatch ? fromMatch[2].trim() : from.trim();
 
-  addPendingReplyEmails(userName, [{
+  const addedCount = addPendingReplyEmails(userName, [{
     gmailId: msgId,
     from: displayName,
     fromEmail,
@@ -229,7 +283,12 @@ async function handleSocial(userName: string, msgId: string, from: string, resul
     scannedAt: Date.now(),
   }]);
 
-  logger.info({ from: displayName, msgId }, "[BgEmailScanner] Added to pending reply emails");
+  if (addedCount > 0) {
+    logger.info({ from: displayName, msgId }, "[BgEmailScanner] Added to pending reply emails");
+  }
+  // Deliberately NOT marked read — same reasoning as a genuinely new
+  // pending meeting request: this is still awaiting the user's own reply.
+  return addedCount > 0;
 }
 
 // ── Shared email fetch helper ─────────────────────────────────────────────────
@@ -429,10 +488,16 @@ async function runScan(userName: string): Promise<void> {
     const { skipped: socialSkipped } = await fetchAndClassify(
       gmail, socialQ, 30, 20, userName,
       async (u, id, from, subject, body, res) => {
-        if (res.action === "meeting_request") { await handleMeeting(u, id, from, subject, res, confirmedMeetings); meetings++; }
+        // meetings/socials only count when their handler reports something
+        // genuinely NEW happened (see each function's own comment) — records/
+        // orders always count since handleRecord/handleOrder mark their
+        // source email read immediately, so a given gmailId structurally
+        // can't be reprocessed by a later scan the way an unread meeting/
+        // reply can.
+        if (res.action === "meeting_request") { if (await handleMeeting(u, id, from, subject, res, confirmedMeetings)) meetings++; }
         else if (res.action === "save_to_records") { await handleRecord(u, id, body, res); records++; filedRecordsCount++; }
         else if (res.action === "save_to_orders") { await handleOrder(u, id, from, subject, res); orders++; }
-        else if (res.action === "needs_reply") { await handleSocial(u, id, from, res); socials++; }
+        else if (res.action === "needs_reply") { if (await handleSocial(u, id, from, res)) socials++; }
         else if (res.action === "urgent_alert") { urgentAlerts.push({ subject, summary: res.summary ?? subject, gmailId: id }); }
         else if (res.action === "fyi") { fyiItems.push({ subject, summary: res.summary ?? subject, gmailId: id }); }
       },
