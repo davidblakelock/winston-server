@@ -302,6 +302,46 @@ function formatProactivePicksReply(city: string, picks: PendingProactivePick[]):
   return `Here's what I found for you in ${city}:\n\n${items}`;
 }
 
+// Cheap regex pre-check — most plain to-dos have no time at all, and this
+// avoids paying for a Haiku call on every single one. Deliberately loose
+// (day names, "tomorrow", "today", or a clock time in either format) since
+// a false positive here just costs one extra Haiku call; a false negative
+// is the actual bug this whole thing exists to catch.
+const TIME_SIGNAL_RE = /\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|\btomorrow\b|\btoday\b|\btonight\b|\bnoon\b|\bmidnight\b|\b\d{1,2}(:\d{2})?\s*(am|pm)\b/i;
+
+// Confirmed live (Dec 6): "Call Midway Hollow Vet Clinic at 9:00 a.m. on
+// Monday to get Lily's flea medicine" was classified as plain add_todo
+// (no reminderTime) instead of add_todo_with_reminder, even though the
+// task text itself names an exact day and time — it was written to the
+// reminders table with fire_at = null and, as a plain to-do with nothing
+// to fire, simply never did. The primary classification call choosing the
+// wrong tag is the proximate cause, but relying on that call to always
+// pick the right tag for every possible phrasing of a time ("at 9am
+// Monday," "tomorrow at 3," "next Tuesday evening," ...) isn't a fix,
+// it's a hope — this is the deterministic safety net: independent of
+// which tag Claude emitted, if the task text itself contains an apparent
+// time/day signal, ask a dedicated, cheap Haiku call to extract it rather
+// than silently writing a reminder that can structurally never fire.
+async function extractImplicitReminderTime(itemText: string, timezone: string): Promise<Date | null> {
+  if (!TIME_SIGNAL_RE.test(itemText)) return null;
+  try {
+    const dateBlock = getCurrentDateTimeBlock(timezone);
+    const resp = await anthropic.messages.create({
+      model: MODEL_HAIKU,
+      max_tokens: 60,
+      system: `${dateBlock}\n\nThe user wrote this as a to-do item. If it names or implies a SPECIFIC day and time (e.g. "at 9am Monday," "tomorrow at 3pm," "tonight"), reply with ONLY that moment as ISO 8601 with timezone offset for "${timezone}" — nothing else, no explanation. If it has a day but no specific time, default to 9:00 AM that day. If it genuinely names no day/time at all (the regex that triggered this was a false positive), reply with exactly: NONE`,
+      messages: [{ role: "user", content: itemText }],
+    });
+    const text = resp.content[0]?.type === "text" ? resp.content[0].text.trim() : "NONE";
+    if (/^none$/i.test(text)) return null;
+    const parsed = new Date(text);
+    return isNaN(parsed.getTime()) ? null : parsed;
+  } catch (err) {
+    logger.warn({ err, itemText }, "[chatHandlerCore] extractImplicitReminderTime failed");
+    return null;
+  }
+}
+
 function buildRemindersBlock(
   rows: Array<{ id: number; reminder_text: string; fire_at: string; for_contact: string | null }>,
   timezone: string
@@ -1290,11 +1330,17 @@ async function handleNewChatInner(req: NewChatRequest): Promise<NewChatResponse>
       }
 
       if (!listName || listName === "to do" || listName === "reminders") {
-        // Plain to-do — write to reminders table with no fire_at
+        // Plain to-do — normally written with no fire_at. But see
+        // extractImplicitReminderTime's comment: if the item text itself
+        // names a day/time (Claude classified this as add_todo instead of
+        // add_todo_with_reminder despite that), that time is recovered
+        // here instead of silently discarded into a reminder that can
+        // never fire.
         for (const item of items) {
           try {
-            await createReminder({ userName: sessionUserName, reminderText: item, fireAt: null as any, timezone });
-            log.info({ item }, "[chatHandlerCore] To-do added to reminders");
+            const implicitFireAt = await extractImplicitReminderTime(item, timezone);
+            await createReminder({ userName: sessionUserName, reminderText: item, fireAt: implicitFireAt as any, timezone });
+            log.info({ item, implicitFireAt }, "[chatHandlerCore] To-do added to reminders");
           } catch (err) {
             log.warn({ err }, "[chatHandlerCore] To-do add failed");
           }
