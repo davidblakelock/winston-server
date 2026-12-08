@@ -569,6 +569,21 @@ async function runScan(userName: string): Promise<void> {
   const newFyiItems = fyiItems.filter(e => !notifiedIds.has(e.gmailId));
   const totalEmails = meetings + records + orders + socials + newUrgentAlerts.length + newFyiItems.length + confirmedMeetings.length;
   const actionableCount = scanReplies.length + scanMeetings.length + urgentAlerts.length;
+  // Confirmed live (Dec 8): a notification said "4 new emails," but opening
+  // the inbox moments later showed only 3 unread — not a counting bug,
+  // the math was exactly right (4 = 1 order + 3 urgent/fyi items), but
+  // records/orders/confirmedMeetings get marked read the instant they're
+  // filed (see handleRecord/handleOrder/handleMeeting's mark-read fix),
+  // so by the time the user actually looks, that 1 order was never going
+  // to still be sitting there as an "unread email." The title's own
+  // wording promised a literal unread count and didn't deliver one.
+  // stillUnreadCount is just the subset that's genuinely still sitting
+  // unread when this notification goes out — meetings/socials only count
+  // here if they're real new pending items (handleMeeting/handleSocial's
+  // own return value already filtered that), matching exactly what
+  // "check my email" will find a moment later.
+  const stillUnreadCount = meetings + socials + newUrgentAlerts.length + newFyiItems.length;
+  const autoFiledCount = records + orders + confirmedMeetings.length;
 
   // Vacation mode's whole premise is "only notify me if it's genuinely
   // urgent" — but until now this only nudged the classifier's judgment on
@@ -582,7 +597,15 @@ async function runScan(userName: string): Promise<void> {
 
   if (totalEmails > 0) {
     if (shouldNotify) {
-      const title = `📬 ${totalEmails} new email${totalEmails === 1 ? "" : "s"}`;
+      // "X new emails" now says stillUnreadCount, not totalEmails — see
+      // that variable's comment above. When everything this scan found
+      // was auto-filed (an order/record/meeting confirmation, nothing
+      // left unread), there's no unread count to report at all, so the
+      // title switches to naming what was actually filed instead of
+      // claiming a nonexistent "0 new emails."
+      const title = stillUnreadCount > 0
+        ? `📬 ${stillUnreadCount} new email${stillUnreadCount === 1 ? "" : "s"}`
+        : `📬 ${autoFiledCount} update${autoFiledCount === 1 ? "" : "s"} filed`;
       const body = actionableCount > 0 ? `${actionableCount} might need your attention` : "Nothing urgent";
       const hasActionable = actionableCount > 0;
       await sendFcmNotification({
@@ -597,7 +620,7 @@ async function runScan(userName: string): Promise<void> {
           ...(hasActionable ? { pushCategoryId: "email-action" } : {}),
         },
       });
-      logger.info({ userName, totalEmails, actionableCount }, "[BgEmailScanner] Email scan push sent");
+      logger.info({ userName, totalEmails, stillUnreadCount, autoFiledCount, actionableCount }, "[BgEmailScanner] Email scan push sent");
     } else {
       logger.info({ userName, totalEmails, vacationMode }, "[BgEmailScanner] Push suppressed — vacation mode, nothing urgent");
     }
