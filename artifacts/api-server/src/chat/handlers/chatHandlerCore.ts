@@ -961,7 +961,20 @@ async function handleNewChatInner(req: NewChatRequest): Promise<NewChatResponse>
   log.info({ fullSystem: (stableSystem + dynamicPrompt).slice(0, 2000) }, "[chatHandlerCore] Full system prompt");
   const primaryResponse = await anthropic.messages.create({
     model:      MODEL_SONNET,
-    max_tokens: 1024,
+    // Was 1024 — confirmed live that's tight enough to cut a genuinely
+    // long, legitimate answer off mid-sentence: asked to compare three
+    // lodging options for a Camino de Santiago trip (self-guided/
+    // supported/small-group, each with real specifics), the reply ended
+    // exactly at "**Option 3: Small Group Guided**" with nothing after
+    // it — not a formatting glitch, the token budget ran out mid-answer.
+    // This call also backs full email drafts (email_compose explicitly
+    // asks for "whatever length and structure the content actually
+    // calls for," no brevity default) and detailed itinerary/comparison
+    // answers like this one — raised to match the Morning Run Down's own
+    // budget below, since both are "one long, detailed, structured reply"
+    // use cases. Costs nothing extra on the common short-reply case —
+    // generation stops at a natural end, this only raises the ceiling.
+    max_tokens: 8000,
     system:     systemBlocks as Anthropic.TextBlockParam[],
     tools:      [{ type: "web_search_20250305" as const, name: "web_search" }],
     messages,
