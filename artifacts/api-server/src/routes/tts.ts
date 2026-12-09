@@ -37,11 +37,30 @@ function hashTtsText(s: string): string {
 // ── Sentence splitter ─────────────────────────────────────────────────────────
 
 /**
- * Split text into speakable chunks.
- * Targets 80–220 char chunks aligned to sentence boundaries so each
- * ElevenLabs request is small enough to return quickly.
+ * Split text into speakable chunks, aligned to sentence boundaries.
+ *
+ * Confirmed live this was the direct cause of two separate reports — flat,
+ * same-sounding cadence with no natural pauses, and audio that sounds
+ * "muddled" or "compressed" at points. The old 80-220 char target meant
+ * almost every sentence (sometimes every 2-3 short ones) became its OWN
+ * independent ElevenLabs synthesis call, each with zero knowledge of what
+ * came before or after it — the model can't produce natural cross-sentence
+ * pacing/pauses for text it never sees as connected, and every one of those
+ * call boundaries is a point where two independently-encoded MP3 streams
+ * get raw-concatenated together (see the route below), which is exactly
+ * where a seam/artifact would show up. A real Morning Run Down (several
+ * thousand characters) was hitting 20-30+ of these seams.
+ *
+ * Raised to a ~1800 char target — large enough to cover several sentences
+ * of real paragraph context per call (natural prosody needs that context,
+ * not just grammatically complete chunks) and cut the seam count by an
+ * order of magnitude, while staying comfortably under ElevenLabs' per-
+ * request text limit and still starting playback quickly (this is the
+ * streaming endpoint — audio for a ~1800 char chunk still starts arriving
+ * well before the whole chunk finishes synthesizing).
  */
 function splitIntoSentences(text: string): string[] {
+  const CHUNK_TARGET_CHARS = 1800;
   // Split on sentence-ending punctuation followed by whitespace
   const parts = text.split(/(?<=[.!?])\s+/);
   const chunks: string[] = [];
@@ -49,7 +68,7 @@ function splitIntoSentences(text: string): string[] {
 
   for (const part of parts) {
     current = current ? `${current} ${part}` : part;
-    if (current.length >= 100 || /[.!?]["']?$/.test(current)) {
+    if (current.length >= CHUNK_TARGET_CHARS) {
       const trimmed = current.trim();
       if (trimmed) chunks.push(trimmed);
       current = "";
