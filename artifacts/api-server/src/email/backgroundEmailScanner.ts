@@ -568,7 +568,22 @@ async function runScan(userName: string): Promise<void> {
   const newUrgentAlerts = urgentAlerts.filter(e => !notifiedIds.has(e.gmailId));
   const newFyiItems = fyiItems.filter(e => !notifiedIds.has(e.gmailId));
   const totalEmails = meetings + records + orders + socials + newUrgentAlerts.length + newFyiItems.length + confirmedMeetings.length;
-  const actionableCount = scanReplies.length + scanMeetings.length + urgentAlerts.length;
+  // Confirmed live (Jan 1): the notification could say "1 update filed"
+  // (the auto-filed branch below, meaning nothing new is unread) while the
+  // body, in the very same push, said "2 might need your attention" — a
+  // flat contradiction. Root cause: actionableCount was computed from the
+  // FULL current pending state (scanReplies/scanMeetings's entire
+  // outstanding lists, plus urgentAlerts' raw this-scan array with no
+  // notifiedIds dedup at all) — completely unscoped from stillUnreadCount
+  // below, which is careful to only count genuinely NEW activity this
+  // scan. An old reply or meeting left over from a previous scan (or an
+  // urgent alert already notified about before) could make actionableCount
+  // nonzero even on a scan that found nothing new at all. Rescoped to the
+  // same "new this scan" basis stillUnreadCount uses (excluding fyiItems,
+  // which are informational, not something that "needs your attention")
+  // so the two halves of one notification can no longer disagree — if
+  // stillUnreadCount is ever 0, this is now mathematically 0 too.
+  const actionableCount = meetings + socials + newUrgentAlerts.length;
   // Confirmed live (Dec 8): a notification said "4 new emails," but opening
   // the inbox moments later showed only 3 unread — not a counting bug,
   // the math was exactly right (4 = 1 order + 3 urgent/fyi items), but
