@@ -632,7 +632,18 @@ router.post("/lists/shopping", async (req: Request, res: Response) => {
   // multi-clause sentence into a grocery list. A manually-attached URL only
   // ever applies to a single-item add (e.g. saving a product page), so it's
   // dropped for a multi-item split rather than wrongly attached to all of them.
-  const items = item.split(",").map((s) => s.trim()).filter(Boolean);
+  //
+  // Confirmed live this still broke on "Add beer, bacon and eggs" typed
+  // directly into this same field — the same command-style phrasing used
+  // in chat, where Claude itself strips the verb before ever calling
+  // addItems(). This route never did that stripping, so the leading "Add "
+  // stayed glued to the first split item: "add beer" as a literal saved
+  // item name, instead of "beer". Stripped here, once, before the comma
+  // split, so it can't land on item 1 specifically (or any item, if the
+  // user's whole phrase is genuinely just one word like "Add" followed by
+  // nothing of substance after stripping).
+  const withoutLeadingVerb = item.replace(/^\s*(?:please\s+)?add\b(?:\s+to\s+(?:the\s+)?(?:shopping\s+)?list)?\s*:?\s*/i, "");
+  const items = (withoutLeadingVerb || item).split(",").map((s) => s.trim()).filter(Boolean);
   const itemUrl = items.length === 1 ? manualUrl : null;
 
   const targetUser = ownerUserName?.trim() ?? userName;
